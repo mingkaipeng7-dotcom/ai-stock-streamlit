@@ -215,6 +215,26 @@ def _make_lgbm() -> "LGBMClassifier":
         n_jobs=2,
         verbose=-1,
     )
+def _prepare_wf_dataset(df: pd.DataFrame, days: int) -> tuple[pd.DataFrame, list[str]]:
+    data = df.copy()
+
+    # 若尚未算技術指標或缺特徵欄，先補算一次
+    missing_before = [c for c in FEATURES if c not in data.columns]
+    if missing_before and "Close" in data.columns:
+        data = add_indicators(data)
+
+    future_ret = data["Close"].shift(-days) / data["Close"] - 1
+    data["Target"] = (future_ret > 0).astype(float).where(future_ret.notna())
+    data["FutureRet"] = future_ret
+
+    usable_features = [c for c in FEATURES if c in data.columns]
+    if not usable_features:
+        return pd.DataFrame(), []
+
+    data = data.replace([np.inf, -np.inf], np.nan).dropna(
+        subset=usable_features + ["Target", "FutureRet"]
+    )
+    return data, usable_features
 
 
 def _run_wf_model(
@@ -227,11 +247,9 @@ def _run_wf_model(
     step: int = 60,
     embargo: int = 10,
 ) -> dict:
-    data = df.copy()
-    future_ret = data["Close"].shift(-days) / data["Close"] - 1
-    data["Target"] = (future_ret > 0).astype(float).where(future_ret.notna())
-    data["FutureRet"] = future_ret
-    data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES + ["Target", "FutureRet"])
+    data, usable_features = _prepare_wf_dataset(df, days=days)
+    if data.empty or not usable_features:
+        return {"交易次數": 0, "扣成本勝率%": np.nan, "平均單筆%": np.nan, "累計近似%": np.nan}
 
     trades = []
     n = len(data)
@@ -244,8 +262,8 @@ def _run_wf_model(
         if tr["Target"].nunique() < 2:
             continue
         model = model_factory()
-        model.fit(tr[FEATURES], tr["Target"].astype(int))
-        probs = model.predict_proba(te[FEATURES])[:, 1]
+        model.fit(tr[usable_features], tr["Target"].astype(int))
+        probs = model.predict_proba(te[usable_features])[:, 1]
         hit = te.loc[probs >= prob_th, "FutureRet"] - cost
         trades.extend(hit.tolist())
 
@@ -273,6 +291,7 @@ def compare_models_backtest(
     cost_pct = round(cost * 100, 2)
 
     rows = []
+
     xgb_res = _run_wf_model(df, cost=cost, model_factory=_make_xgb, days=days, prob_th=prob_th)
     rows.append({
         "股票": stock,
@@ -433,11 +452,21 @@ def _run_wf_equity_curve(
     step: int = 60,
     embargo: int = 10,
 ) -> tuple[pd.DataFrame, dict]:
-    data = df.copy()
-    future_ret = data["Close"].shift(-days) / data["Close"] - 1
-    data["Target"] = (future_ret > 0).astype(float).where(future_ret.notna())
-    data["FutureRet"] = future_ret
-    data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES + ["Target", "FutureRet"])
+    data, usable_features = _prepare_wf_dataset(df, days=days)
+    if data.empty or not usable_features:
+        summary = {
+            "模型": model_name,
+            "交易次數": 0,
+            "最終資金指數": initial_capital,
+            "總報酬%": 0.0,
+            "最大回撤MDD%": 0.0,
+            "扣成本勝率%": np.nan,
+        }
+        return pd.DataFrame(), summary
+
+
+
+
 
     equity = float(initial_capital)
     peak = equity
@@ -456,8 +485,8 @@ def _run_wf_equity_curve(
             continue
 
         model = model_factory()
-        model.fit(tr[FEATURES], tr["Target"].astype(int))
-        probs = model.predict_proba(te[FEATURES])[:, 1]
+        model.fit(tr[usable_features], tr["Target"].astype(int))
+        probs = model.predict_proba(te[usable_features])[:, 1]
         hit_rets = te.loc[probs >= prob_th, "FutureRet"] - cost
 
         for dt, r in hit_rets.items():
