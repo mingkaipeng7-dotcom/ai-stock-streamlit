@@ -22,6 +22,8 @@ from scanner import (
     run_batch_scan,
     save_scan_results,
 )
+from fundamentals import get_fundamentals, screen_fundamentals
+from news_feed import get_latest_news
 
 st.set_page_config(page_title="AI 台美股分析系統", layout="wide")
 st.title("AI 台美股智慧分析與回測系統")
@@ -60,7 +62,7 @@ with st.sidebar:
         st.toast("已帶入自選股，請切到「多股掃描榜」或等待自動執行")
 
     ticker = selected_ticker
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細", "資金控管計算機"])
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細", "資金控管計算機","基本面與新聞"])
 
 with tab1:
     if st.button("開始分析單股", type="primary"):
@@ -285,3 +287,34 @@ with tab5:
         st.dataframe(pd.DataFrame([plan]), use_container_width=True)
     except Exception as e:
         st.warning(str(e))
+with tab6:
+    st.subheader("基本面快篩 ＋ 最新即時新聞")
+
+    c1, c2, c3 = st.columns(3)
+    min_roe = c1.number_input("最低 ROE %（空白不擋）", value=0.0, step=2.0)
+    max_pe = c2.number_input("最高本益比 PE", value=80.0, step=5.0)
+    news_limit = c3.slider("新聞顯示則數", 5, 20, 10)
+
+    pool = list(st.session_state.get("watchlist", [])) or (TW_WATCHLIST + US_WATCHLIST)
+    if st.button("批次執行基本面快篩", type="primary"):
+        with st.spinner("抓取基本面指標中..."):
+            st.session_state["fund_df"] = screen_fundamentals(pool, min_roe=min_roe, max_pe=max_pe)
+
+    fund_df = st.session_state.get("fund_df")
+    if fund_df is not None and not fund_df.empty:
+        st.dataframe(fund_df, use_container_width=True)
+
+    st.divider()
+    st.markdown(f"**{ticker} 最新即時新聞**")
+    fund_single = get_fundamentals(ticker)
+    news_items = get_latest_news(ticker, company_name=fund_single.get("公司名稱", ""), limit=news_limit)
+
+    if not news_items:
+        st.info("目前抓不到最新新聞，可稍後再試或改查其他代號。")
+    else:
+        for item in news_items:
+            st.markdown(
+                f"- **[{item['標籤']}]** [{item['標題']}]({item['連結']})  \n"
+                f"  <small>{item['來源']}｜{item['時間']}</small>",
+                unsafe_allow_html=True,
+            )
