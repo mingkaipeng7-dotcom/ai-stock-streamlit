@@ -600,3 +600,38 @@ def get_normalized_comparison(stocks: list[str], period: str = "6mo") -> pd.Data
     # 歸零公式：(當日價 / 起始日價 - 1) * 100
     norm_df = (close_df / close_df.iloc[0] - 1.0) * 100.0
     return norm_df.round(2)
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_market_regime(ticker: str, label: str) -> dict:
+    try:
+        df = get_data(ticker, period="6mo")
+        if df is None or df.empty or "Close" not in df.columns:
+            return {"label": label, "ticker": ticker, "status": "unknown", "text": "無資料", "note": ""}
+
+        close = df["Close"].dropna()
+        if len(close) < 60:
+            return {"label": label, "ticker": ticker, "status": "unknown", "text": "資料不足", "note": ""}
+
+        ma20 = float(close.rolling(20).mean().iloc[-1])
+        ma60 = float(close.rolling(60).mean().iloc[-1])
+        last = float(close.iloc[-1])
+
+        above_20 = last >= ma20
+        above_60 = last >= ma60
+
+        if above_20 and above_60:
+            status, text, note = "bull", "🟢 多頭環境", "站上 MA20 & MA60，可正常依風控下單"
+        elif (not above_20) and (not above_60):
+            status, text, note = "bear", "🔴 空頭環境", "跌破雙均線，建議縮減部位或提高門檻"
+        else:
+            status, text, note = "sideways", "🟡 盤整／轉弱", "均線糾結或破其一，建議部位減半"
+
+        return {
+            "label": label,
+            "ticker": ticker,
+            "status": status,
+            "text": text,
+            "note": f"{note}（現價 {last:.2f} / MA20 {ma20:.2f} / MA60 {ma60:.2f}）",
+        }
+    except Exception:
+        return {"label": label, "ticker": ticker, "status": "unknown", "text": "讀取失敗", "note": ""}

@@ -13,6 +13,7 @@ from core import (
     calculate_position_size,
     get_equity_curves_comparison,
     get_normalized_comparison,
+    get_market_regime
 )
 from scanner import (
     TW_WATCHLIST,
@@ -36,7 +37,8 @@ if "watchlist" not in st.session_state:
 
 st.session_state.setdefault("sync_scan_requested", False)
 st.session_state.setdefault("sync_scan_mode", "two_stage")  # "pre" | "two_stage" | "full"
-
+tw_regime = get_market_regime("0050.TW", "台股基準")
+us_regime = get_market_regime("SPY", "美股基準")
 with st.sidebar:
     st.header("自選股管理（自動記憶）")
     new_ticker = st.text_input("新增代號（例：2308.TW、AMD）", value="").strip().upper()
@@ -69,8 +71,12 @@ with st.sidebar:
     horizon = st.selectbox("相似歷史天數", [5, 10, 20], index=1)
     stop_atr = st.slider("ATR 停損倍數", 1.0, 3.0, 1.5, 0.5)
     rr_ratio = st.slider("風險報酬比 (1:R)", 1.0, 3.5, 2.0, 0.5)
-    st.caption(f"目前快取版本：{active_tag}")
-
+st.caption(f"目前快取版本：{active_tag}")
+st.divider()
+st.caption("大盤環境濾網")
+c_tw, c_us = st.columns(2)
+c_tw.metric("0050.TW", tw_regime["text"].split()[0], tw_regime["text"].split()[-1])
+c_us.metric("SPY", us_regime["text"].split()[0], us_regime["text"].split()[-1])      
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細", "資金控管計算機","基本面與新聞"])
 
 with tab1:
