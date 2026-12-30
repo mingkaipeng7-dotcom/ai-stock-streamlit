@@ -420,3 +420,121 @@ def calculate_position_size(
         result["實際風報比"] = round(rr, 2)
 
     return result
+
+def _run_wf_equity_curve(
+    df: pd.DataFrame,
+    cost: float,
+    model_factory,
+    model_name: str,
+    days: int = 10,
+    prob_th: float = 0.58,
+    initial_capital: float = 100.0,
+    train_window: int = 500,
+    step: int = 60,
+    embargo: int = 10,
+) -> tuple[pd.DataFrame, dict]:
+    data = df.copy()
+    future_ret = data["Close"].shift(-days) / data["Close"] - 1
+    data["Target"] = (future_ret > 0).astype(float).where(future_ret.notna())
+    data["FutureRet"] = future_ret
+    data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES + ["Target", "FutureRet"])
+
+    equity = float(initial_capital)
+    peak = equity
+    records = []
+    trade_returns = []
+    trade_idx = 0
+
+    n = len(data)
+    for test_start in range(train_window + embargo, n - days, step):
+        test_end = min(test_start + step, n - days)
+        train_end = test_start - embargo - days
+        if train_end < 250:
+            continue
+        tr, te = data.iloc[:train_end], data.iloc[test_start:test_end]
+        if tr["Target"].nunique() < 2:
+            continue
+
+        model = model_factory()
+        model.fit(tr[FEATURES], tr["Target"].astype(int))
+        probs = model.predict_proba(te[FEATURES])[:, 1]
+        hit_rets = te.loc[probs >= prob_th, "FutureRet"] - cost
+
+        for dt, r in hit_rets.items():
+            trade_idx += 1
+            r = float(r)
+            trade_returns.append(r)
+            equity *= max(0.01, 1.0 + r)
+            peak = max(peak, equity)
+            dd_pct = (equity / peak - 1.0) * 100.0
+            records.append({
+                "序號": trade_idx,
+                "日期": pd.Timestamp(dt),
+                "模型": model_name,
+                "資金指數": round(equity, 2),
+                "回撤%": round(dd_pct, 2),
+                "單筆報酬%": round(r * 100, 2),
+            })
+
+    curve_df = pd.DataFrame(records)
+    if curve_df.empty:
+        summary = {
+            "模型": model_name,
+            "交易次數": 0,
+            "最終資金指數": initial_capital,
+            "總報酬%": 0.0,
+            "最大回撤MDD%": 0.0,
+            "扣成本勝率%": np.nan,
+        }
+        return curve_df, summary
+
+    s = pd.Series(trade_returns)
+    summary = {
+        "模型": model_name,
+        "交易次數": int(len(s)),
+        "最終資金指數": round(float(equity), 2),
+        "總報酬%": round(float((equity / initial_capital - 1.0) * 100), 2),
+        "最大回撤MDD%": round(float(curve_df["回撤%"].min()), 2),
+        "扣成本勝率%": round(float((s > 0).mean() * 100), 1),
+    }
+    return curve_df, summary
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_equity_curves_comparison(
+    stock: str,
+    days: int = 10,
+    prob_th: float = 0.58,
+    period: str = "5y",
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    df = add_indicators(get_data(stock, period=period))
+    cost = 0.0045 if stock.endswith(".TW") else 0.0015
+
+    curves = []
+    summaries = []
+
+    xgb_curve, xgb_sum = _run_wf_equity_curve(
+        df, cost=cost, model_factory=_make_xgb, model_name="XGBoost", days=days, prob_th=prob_th
+    )
+    if not xgb_curve.empty:
+        curves.append(xgb_curve)
+    summaries.append(xgb_sum)
+
+    if HAS_LGBM:
+        lgb_curve, lgb_sum = _run_wf_equity_curve(
+            df, cost=cost, model_factory=_make_lgbm, model_name="LightGBM", days=days, prob_th=prob_th
+        )
+        if not lgb_curve.empty:
+            curves.append(lgb_curve)
+        summaries.append(lgb_sum)
+
+    # 基準線：同區間買進持有（以起算日收盤正規化為 100）
+    base_sub = df.tail(500).copy()
+    bench_df = pd.DataFrame({
+        "日期": base_sub.index,
+        "模型": "買進持有(基準)",
+        "資金指數": (base_sub["Close"] / float(base_sub["Close"].iloc[0]) * 100.0).round(2),
+    })
+
+    all_curves = pd.concat(curves, ignore_index=True) if curves else pd.DataFrame()
+    return all_curves, bench_df, pd.DataFrame(summaries)

@@ -1,6 +1,6 @@
 import pandas as pd
 import streamlit as st
-from charts import plot_kline_with_volume, plot_stock_analysis
+from charts import plot_equity_curves,plot_kline_with_volume, plot_stock_analysis
 from core import (
     HAS_LGBM,
     add_indicators,
@@ -11,6 +11,7 @@ from core import (
     load_watchlist,
     save_watchlist,
     calculate_position_size,
+    get_equity_curves_comparison,
 )
 from scanner import (
     TW_WATCHLIST,
@@ -188,14 +189,32 @@ with tab4:
     if not HAS_LGBM:
         st.caption("目前未偵測到 `lightgbm`，按重算時會先跑 XGBoost；裝好後會自動並排 LightGBM。")
 
-    if st.button("重算目前股票 AI 滾動回測", type="primary"):
-        with st.spinner(f"計算 {bt_ticker} 滾動回測中..."):
+    if st.button("重算目前股票 AI 滾動回測＋資金曲線", type="primary"):
+        with st.spinner(f"計算 {bt_ticker} 滾動回測與資金曲線中..."):
             res_df = compare_models_backtest(bt_ticker, days=bt_days, prob_th=prob_th)
+            curves_df, bench_df, sum_df = get_equity_curves_comparison(
+                bt_ticker, days=bt_days, prob_th=prob_th
+            )
             st.session_state["bt_compare_df"] = res_df
+            st.session_state["eq_curves_df"] = curves_df
+            st.session_state["eq_bench_df"] = bench_df
+            st.session_state["eq_sum_df"] = sum_df
 
-    if "bt_compare_df" in st.session_state:
-        st.markdown("**本次即時重算結果（XGBoost vs LightGBM）**")
-        st.dataframe(st.session_state["bt_compare_df"], use_container_width=True)
+    show_bench = st.checkbox("疊加買進持有基準線（近 500 日正規化）", value=True, key="eq_bench_chk")
+
+    if "eq_curves_df" in st.session_state:
+        sum_df = st.session_state.get("eq_sum_df")
+        if sum_df is not None and not sum_df.empty:
+            st.markdown("**資金曲線摘要（含最大回撤 MDD）**")
+            st.dataframe(sum_df, use_container_width=True)
+
+        eq_fig = plot_equity_curves(
+            bt_ticker,
+            st.session_state["eq_curves_df"],
+            st.session_state.get("eq_bench_df"),
+            show_benchmark=show_bench,
+        )
+        st.plotly_chart(eq_fig, use_container_width=True)
 
     st.divider()
     st.markdown(f"**歷史快取回測表（{active_tag}）**")

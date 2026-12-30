@@ -128,3 +128,71 @@ def plot_kline_with_volume(
     fig.update_yaxes(title_text="價格", row=1, col=1)
     fig.update_yaxes(title_text="成交量", row=2, col=1)
     return fig
+
+def plot_equity_curves(stock: str, curves_df, bench_df=None, show_benchmark: bool = True):
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.08,
+        row_heights=[0.70, 0.30],
+        subplot_titles=(f"{stock} 策略資金曲線（起點 = 100）", "回撤幅度 Drawdown (%)"),
+    )
+
+    palette = {
+        "XGBoost": "#f59e0b",
+        "LightGBM": "#38bdf8",
+    }
+
+    if curves_df is not None and not curves_df.empty:
+        for model_name, grp in curves_df.groupby("模型"):
+            grp = grp.sort_values("日期")
+            color = palette.get(model_name, "#a78bfa")
+            fig.add_trace(
+                go.Scatter(
+                    x=grp["日期"],
+                    y=grp["資金指數"],
+                    mode="lines+markers",
+                    name=model_name,
+                    line=dict(color=color, width=2.2),
+                    marker=dict(size=4),
+                ),
+                row=1,
+                col=1,
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=grp["日期"],
+                    y=grp["回撤%"],
+                    mode="lines",
+                    name=f"{model_name} 回撤",
+                    line=dict(color=color, width=1.4),
+                    fill="tozeroy",
+                    opacity=0.25,
+                ),
+                row=2,
+                col=1,
+            )
+
+    if show_benchmark and bench_df is not None and not bench_df.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=bench_df["日期"],
+                y=bench_df["資金指數"],
+                mode="lines",
+                name="買進持有(基準)",
+                line=dict(color="#94a3b8", width=1.5, dash="dash"),
+            ),
+            row=1,
+            col=1,
+        )
+
+    fig.update_layout(
+        height=620,
+        template="plotly_dark",
+        hovermode="x unified",
+        margin=dict(l=40, r=30, t=55, b=30),
+    )
+    fig.update_yaxes(title_text="資金指數", row=1, col=1)
+    fig.update_yaxes(title_text="回撤 %", row=2, col=1)
+    return fig
