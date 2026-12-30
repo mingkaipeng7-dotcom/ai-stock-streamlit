@@ -31,6 +31,9 @@ active_tag, cached = load_cached_csvs()
 if "watchlist" not in st.session_state:
     st.session_state["watchlist"] = load_watchlist()
 
+st.session_state.setdefault("sync_scan_requested", False)
+st.session_state.setdefault("sync_scan_mode", "two_stage")  # "pre" | "two_stage" | "full"
+
 with st.sidebar:
     st.header("自選股管理（自動記憶）")
     new_ticker = st.text_input("新增代號（例：2308.TW、AMD）", value="").strip().upper()
@@ -50,14 +53,13 @@ with st.sidebar:
         else:
             st.warning("至少保留 1 檔自選股")
 
+    # 一鍵連動多股自動掃描
+    if st.button("一鍵連動掃描（兩段式）", use_container_width=True, type="primary"):
+        st.session_state["sync_scan_requested"] = True
+        st.session_state["sync_scan_mode"] = "two_stage"
+        st.toast("已帶入自選股，請切到「多股掃描榜」或等待自動執行")
+
     ticker = selected_ticker
-    st.divider()
-    st.header("單股分析設定")
-    k_interval = st.radio("K 線週期", ["日線", "60分K", "15分K"], horizontal=True)
-    horizon = st.selectbox("相似歷史天數", [5, 10, 20], index=1)
-    stop_atr = st.slider("ATR 停損倍數", 1.0, 3.0, 1.5, 0.5)
-    rr_ratio = st.slider("風險報酬比（1:R）", 1.0, 3.5, 2.0, 0.5)
-    st.caption(f"目前快取版本：{active_tag}")
 tab1, tab2, tab3, tab4, tab5 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細", "資金控管計算機"])
 
 with tab1:
@@ -96,15 +98,27 @@ with tab1:
 with tab2:
     st.subheader(f"多股自動掃描（預設快取：{active_tag}）")
 
-    col_a, col_b, col_c = st.columns([1.2, 1.2, 1.6])
-    pool_mode = col_a.selectbox("股票池", ["全部（台+美）", "台股清單", "美股清單", "自訂清單"])
-    scan_days = col_multiselect = col_b.multiselect("掃描持有天數", [5, 10, 20], default=[5, 10])
-    custom_raw = col_c.text_input(
-        "自訂代號（逗號或空白分隔）",
-        value=", ".join(TW_WATCHLIST + US_WATCHLIST),
+    watchlist_pool = list(st.session_state.get("watchlist", []))
+    default_custom_text = st.session_state.get(
+        "scan_custom_raw",
+        ", ".join(watchlist_pool or (TW_WATCHLIST + US_WATCHLIST)),
     )
 
-    if pool_mode == "台股清單":
+    col_a, col_b, col_c = st.columns([1.2, 1.2, 1.6])
+    pool_options = ["自選股（同步側邊欄）", "全部（台+美）", "台股清單", "美股清單", "自訂清單"]
+    default_pool_idx = 0 if st.session_state.get("sync_scan_requested") else 1
+
+    pool_mode = col_a.selectbox("股票池", pool_options, index=default_pool_idx)
+    scan_days = col_b.multiselect("掃描持有天數", [5, 10, 20], default=[5, 10])
+    custom_raw = col_c.text_input(
+        "自訂代號（逗號或空白分隔）",
+        value=default_custom_text,
+        key="scan_custom_raw",
+    )
+
+    if pool_mode == "自選股（同步側邊欄）":
+        pool = watchlist_pool or (TW_WATCHLIST + US_WATCHLIST)
+    elif pool_mode == "台股清單":
         pool = TW_WATCHLIST
     elif pool_mode == "美股清單":
         pool = US_WATCHLIST
@@ -113,7 +127,14 @@ with tab2:
     else:
         pool = TW_WATCHLIST + US_WATCHLIST
 
-    top_pre = st.slider("快速預篩保留檔數（兩段式掃描用）", 2, max(len(pool), 2), min(6, max(len(pool), 2)))
+    st.caption(f"目前掃描清單（{len(pool)} 檔）：{', '.join(pool)}")
+
+    top_pre = st.slider(
+        "快速預篩保留檔數（兩段式掃描用）",
+        1,
+        max(len(pool), 1),
+        min(6, max(len(pool), 1)),
+    )
     only_pass_wf = st.checkbox("只顯示滾動 AUC > 0.5 的穩健訊號", value=False)
 
     btn1, btn2, btn3 = st.columns(3)
@@ -121,7 +142,14 @@ with tab2:
     run_full = btn2.button("2. 完整 AI 批次掃描", type="primary")
     run_two_stage = btn3.button("3. 兩段式（先預篩再 AI）")
 
-    if run_pre:
+    # 處理側邊欄一鍵連動
+    auto_mode = None
+    if st.session_state.get("sync_scan_requested"):
+        auto_mode = st.session_state.get("sync_scan_mode", "two_stage")
+        st.session_state["sync_scan_requested"] = False
+        st.info(f"已從左側自選股連動 {len(pool)} 檔，開始執行兩段式掃描...")
+
+    if run_pre or auto_mode == "pre":
         with st.spinner("快速預篩中..."):
             st.session_state["pre_df"] = fast_prescreen(pool, top_n=0)
 
@@ -130,12 +158,15 @@ with tab2:
         st.dataframe(st.session_state["pre_df"], use_container_width=True)
 
     target_pool = None
-    if run_full:
+    if run_full or auto_mode == "full":
         target_pool = pool
-    elif run_two_stage:
+    elif run_two_stage or auto_mode == "two_stage":
         pre = fast_prescreen(pool, top_n=top_pre)
         st.session_state["pre_df"] = pre
-        target_pool = [s for s in pre["股票"].tolist() if "錯誤" not in pre.columns or pd.isna(pre.loc[pre["股票"] == s, "錯誤"]).all()]
+        if "錯誤" in pre.columns:
+            target_pool = pre.loc[pre["錯誤"].isna(), "股票"].tolist()
+        else:
+            target_pool = pre["股票"].tolist()
 
     if target_pool is not None:
         days_to_run = scan_days or [10]
@@ -147,30 +178,16 @@ with tab2:
             status.text(msg)
 
         new_scan, new_pos = run_batch_scan(
-            target_pool, days_list=days_to_run, stop_atr=stop_atr, rr_ratio=rr_ratio, progress_cb=_cb
+            target_pool,
+            days_list=days_to_run,
+            stop_atr=stop_atr,
+            rr_ratio=rr_ratio,
+            progress_cb=_cb,
         )
         saved_tag = save_scan_results(new_scan, new_pos)
         st.session_state["scan_df"] = new_scan
         st.session_state["pos_df"] = new_pos
         st.success(f"掃描完成並已存檔為 {saved_tag}（共 {len(target_pool)} 檔）")
-
-    display_scan = st.session_state.get("scan_df", cached.get("scan"))
-    if display_scan is not None and not display_scan.empty:
-        view_df = display_scan.copy()
-        if only_pass_wf and "滾動AUC" in view_df.columns:
-            view_df = view_df[pd.to_numeric(view_df["滾動AUC"], errors="coerce") > 0.5]
-        if "滾動AUC" in view_df.columns and "最新模型分數" in view_df.columns:
-            view_df = view_df.sort_values(["滾動AUC", "最新模型分數"], ascending=[False, False])
-        st.dataframe(view_df, use_container_width=True)
-        st.download_button(
-            "下載目前掃描榜 CSV",
-            data=view_df.to_csv(index=False).encode("utf-8-sig"),
-            file_name="scan_filtered.csv",
-            mime="text/csv",
-        )
-    else:
-        st.info("尚無掃描榜單，請點上方按鈕開始。")
-
 with tab3:
     pos_view = st.session_state.get("pos_df", cached.get("pos"))
     if pos_view is not None and not pos_view.empty:
