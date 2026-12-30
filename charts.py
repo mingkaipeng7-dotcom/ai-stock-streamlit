@@ -196,3 +196,40 @@ def plot_equity_curves(stock: str, curves_df, bench_df=None, show_benchmark: boo
     fig.update_yaxes(title_text="資金指數", row=1, col=1)
     fig.update_yaxes(title_text="回撤 %", row=2, col=1)
     return fig
+
+def plot_normalized_comparison(norm_df, title: str = "多股歸零疊加比較圖（起點 = 0%）"):
+    fig = go.Figure()
+
+    # 畫 0% 基準虛線
+    fig.add_hline(
+        y=0,
+        line_dash="dash",
+        line_color="#94a3b8",
+        annotation_text="基準 0%",
+        annotation_position="bottom right",
+    )
+
+    for col in norm_df.columns:
+        last_val = norm_df[col].iloc[-1]
+        fig.add_trace(
+            go.Scatter(
+                x=norm_df.index,
+                y=norm_df[col],
+                mode="lines",
+                name=f"{col} ({last_val:+.2f}%)",
+                line=dict(width=2.2),
+                hovertemplate="%{x|%Y-%m-%d}<br><b>%{fullData.name}</b><br>累計報酬: %{y:+.2f}%<extra></extra>",
+            )
+        )
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="日期",
+        yaxis_title="累計漲跌幅 (%)",
+        height=520,
+        template="plotly_dark",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(l=40, r=30, t=65, b=35),
+    )
+    return fig

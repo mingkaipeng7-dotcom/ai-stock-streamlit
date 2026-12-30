@@ -1,6 +1,6 @@
 import pandas as pd
 import streamlit as st
-from charts import plot_equity_curves,plot_kline_with_volume, plot_stock_analysis
+from charts import plot_normalized_comparison,plot_equity_curves,plot_kline_with_volume, plot_stock_analysis
 from core import (
     HAS_LGBM,
     add_indicators,
@@ -12,6 +12,7 @@ from core import (
     save_watchlist,
     calculate_position_size,
     get_equity_curves_comparison,
+    get_normalized_comparison,
 )
 from scanner import (
     TW_WATCHLIST,
@@ -97,6 +98,50 @@ with tab1:
             st.dataframe(pd.DataFrame([pos]), use_container_width=True)
         except Exception as e:
             st.error(f"分析失敗：{e}")
+
+st.divider()
+st.subheader("多股歸零疊加比較（強弱勢對比）")
+
+wl = list(st.session_state.get("watchlist", [ticker]))
+default_compare = [ticker] + [s for s in wl if s != ticker][:3]
+
+c1, c2 = st.columns([2.2, 1.0])
+compare_stocks = c1.multiselect(
+    "選擇要疊加比較的股票（可跨台／美股）",
+    options=wl,
+    default=default_compare,
+    key="norm_compare_stocks",
+)
+compare_period = c2.selectbox(
+    "比較區間",
+    ["1mo", "3mo", "6mo", "1y", "2y"],
+    index=2,
+    key="norm_compare_period",
+)
+
+if st.button("產生歸零疊加比較圖"):
+    if len(compare_stocks) < 1:
+        st.warning("請至少選擇 1 檔股票")
+    else:
+        with st.spinner("對齊日期並計算歸零報酬中..."):
+            norm_df = get_normalized_comparison(compare_stocks, period=compare_period)
+        if norm_df.empty:
+            st.error("無法取得共同區間資料，請確認代號是否正確。")
+        else:
+            fig_norm = plot_normalized_comparison(
+                norm_df,
+                title=f"歸零疊加比較圖（{compare_period}｜起點 {norm_df.index[0].strftime('%Y-%m-%d')} = 0%）",
+            )
+            st.plotly_chart(fig_norm, use_container_width=True)
+
+            # 順便列出區間績效排行表
+            summary = pd.DataFrame({
+                "股票": norm_df.columns,
+                "區間累計報酬%": norm_df.iloc[-1].values,
+                "期間最高%": norm_df.max().values,
+                "期間最低%": norm_df.min().values,
+            }).sort_values("區間累計報酬%", ascending=False).reset_index(drop=True)
+            st.dataframe(summary, use_container_width=True)
 with tab2:
     st.subheader(f"多股自動掃描（預設快取：{active_tag}）")
 

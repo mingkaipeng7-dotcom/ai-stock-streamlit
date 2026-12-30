@@ -538,3 +538,36 @@ def get_equity_curves_comparison(
 
     all_curves = pd.concat(curves, ignore_index=True) if curves else pd.DataFrame()
     return all_curves, bench_df, pd.DataFrame(summaries)
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_normalized_comparison(stocks: list[str], period: str = "6mo") -> pd.DataFrame:
+    """
+    下載多檔股票收盤價，對齊共同起始日並歸零為累計漲跌幅(%)
+    """
+    series_dict = {}
+    for s in stocks:
+        ticker = s.strip().upper()
+        if not ticker:
+            continue
+        try:
+            df = get_data(ticker, period=period)
+            if df is not None and not df.empty and "Close" in df.columns:
+                ser = df["Close"].copy()
+                # 移除時區資訊，避免台股(.TW)與美股索引無法對齊
+                ser.index = pd.to_datetime(ser.index).tz_localize(None).normalize()
+                ser = ser[~ser.index.duplicated(keep="last")]
+                series_dict[ticker] = ser
+        except Exception:
+            continue
+
+    if not series_dict:
+        return pd.DataFrame()
+
+    # 合併並用前值填補假日差異（例如台美股休市日不同）
+    close_df = pd.DataFrame(series_dict).sort_index().ffill().dropna(how="any")
+    if close_df.empty:
+        return pd.DataFrame()
+
+    # 歸零公式：(當日價 / 起始日價 - 1) * 100
+    norm_df = (close_df / close_df.iloc[0] - 1.0) * 100.0
+    return norm_df.round(2)
