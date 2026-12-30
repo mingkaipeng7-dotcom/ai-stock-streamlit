@@ -63,6 +63,14 @@ with st.sidebar:
         st.toast("已帶入自選股，請切到「多股掃描榜」或等待自動執行")
 
     ticker = selected_ticker
+    st.divider()
+    st.header("單股分析設定")
+    k_interval = st.radio("K 線週期", ["日線", "60分K", "15分K"], horizontal=True)
+    horizon = st.selectbox("相似歷史天數", [5, 10, 20], index=1)
+    stop_atr = st.slider("ATR 停損倍數", 1.0, 3.0, 1.5, 0.5)
+    rr_ratio = st.slider("風險報酬比 (1:R)", 1.0, 3.5, 2.0, 0.5)
+    st.caption(f"目前快取版本：{active_tag}")
+
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細", "資金控管計算機","基本面與新聞"])
 
 with tab1:
