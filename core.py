@@ -1,0 +1,297 @@
+import os
+os.environ["CURL_CA_BUNDLE"] = r"C:\Users\Public\cacert.pem"
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_data(stock: str, period: str = "5y") -> pd.DataFrame:
+    df = yf.download(stock, period=period, auto_adjust=True, progress=False)
+    if df.empty:
+        raise ValueError(f"無法取得股票資料：{stock}")
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    return df.dropna().sort_index().copy()
+
+
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    close, high, low, volume = df["Close"], df["High"], df["Low"], df["Volume"]
+
+    for n in [5, 10, 20, 60]:
+        ma = close.rolling(n).mean()
+        df[f"MA{n}"] = ma
+        df[f"MA_Ratio{n}"] = close / ma - 1
+
+    delta = close.diff()
+    avg_gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    avg_loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    df["RSI"] = 100 - 100 / (1 + rs)
+
+    mid = close.rolling(20).mean()
+    std = close.rolling(20).std()
+    upper, lower = mid + 2 * std, mid - 2 * std
+    df["BB_Position"] = (close - lower) / (upper - lower).replace(0, np.nan)
+    df["Volume_Ratio"] = volume / volume.rolling(20).mean().replace(0, np.nan)
+
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    df["ATR"] = tr.rolling(14).mean()
+    return df
+
+
+def analyze_position_and_similarity(
+    stock: str, df: pd.DataFrame, horizon: int = 10, stop_atr: float = 1.5, rr_ratio: float = 2.0, k: int = 25
+) -> dict:
+    last = df.iloc[-1]
+    close, ma20, atr = float(last["Close"]), float(last["MA20"]), float(last["ATR"])
+
+    pct_rank = float((df["Close"].tail(120) <= close).mean() * 100)
+    zone = "相對高檔" if pct_rank >= 75 else ("相對低檔" if pct_rank <= 25 else "整理區間")
+
+    buy_low = min(close - 0.5 * atr, ma20 * 0.99)
+    buy_high = max(close, ma20)
+    if buy_low > buy_high:
+        buy_low, buy_high = buy_high, buy_low
+
+    sim_cols = ["RSI", "BB_Position", "MA_Ratio20", "Volume_Ratio"]
+    hist = df.copy()
+    hist["Future_Ret"] = hist["Close"].shift(-horizon) / hist["Close"] - 1
+    hist = hist.iloc[:-horizon].replace([np.inf, -np.inf], np.nan).dropna(subset=sim_cols + ["Future_Ret"])
+
+    ref = hist[sim_cols]
+    std = ref.std().replace(0, 1)
+    target_vec = (df[sim_cols].iloc[-1] - ref.mean()) / std
+    dist = np.sqrt((((ref - ref.mean()) / std) - target_vec) ** 2).sum(axis=1)
+    nearest = hist.assign(dist=dist).nsmallest(k, "dist")
+
+    stop = close - stop_atr * atr
+    risk = max(close - stop, 1e-6)
+    target = close + rr_ratio * risk
+
+    return {
+        "股票": stock,
+        "現價": round(close, 2),
+        "120日分位%": round(pct_rank, 1),
+        "位置判斷": zone,
+        "建議買進區間": f"{buy_low:.2f} ~ {buy_high:.2f}",
+        "ATR停損": round(stop, 2),
+        "停利參考": round(target, 2),
+        "風報比": f"1:{rr_ratio:.1f}",
+        f"相似{k}筆勝率%": round(float((nearest["Future_Ret"] > 0).mean() * 100), 1),
+        f"相似{k}筆均酬%": round(float(nearest["Future_Ret"].mean() * 100), 2),
+    }
+
+from sklearn.metrics import accuracy_score, roc_auc_score
+from xgboost import XGBClassifier
+
+FEATURES = [
+    "Return1", "Return5", "Return10", "Return20",
+    "MA_Ratio5", "MA_Ratio10", "MA_Ratio20", "MA_Ratio60",
+    "RSI", "MACD", "Signal", "MACD_Hist",
+    "BB_Position", "BB_Width", "Volume_Ratio",
+    "ATR_Pct", "K", "D", "Volatility",
+]
+
+
+def _make_xgb() -> XGBClassifier:
+    return XGBClassifier(
+        n_estimators=200,
+        max_depth=3,
+        learning_rate=0.03,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=2.0,
+        objective="binary:logistic",
+        eval_metric="logloss",
+        random_state=42,
+        n_jobs=2,
+    )
+
+
+def walk_forward_eval(
+    df: pd.DataFrame,
+    days: int = 10,
+    train_window: int = 500,
+    step: int = 60,
+    embargo: int = 10,
+) -> dict:
+    data = df.copy()
+    future = data["Close"].shift(-days)
+    data["Target"] = (future > data["Close"]).astype(float).where(future.notna())
+    data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES + ["Target"])
+
+    oof_probs, oof_true = [], []
+    n = len(data)
+    for test_start in range(train_window + embargo, n - days, step):
+        test_end = min(test_start + step, n - days)
+        train_end = test_start - embargo - days
+        if train_end < 250:
+            continue
+        tr, te = data.iloc[:train_end], data.iloc[test_start:test_end]
+        if tr["Target"].nunique() < 2 or te["Target"].nunique() < 2:
+            continue
+        model = _make_xgb()
+        model.fit(tr[FEATURES], tr["Target"].astype(int))
+        oof_probs.extend(model.predict_proba(te[FEATURES])[:, 1])
+        oof_true.extend(te["Target"].astype(int).values)
+
+    if len(oof_true) < 50:
+        return {"wf_auc": np.nan, "wf_win_rate": np.nan, "wf_samples": len(oof_true)}
+    return {
+        "wf_auc": round(float(roc_auc_score(oof_true, oof_probs)), 3),
+        "wf_win_rate": round(float(np.mean(oof_true)) * 100, 2),
+        "wf_samples": len(oof_true),
+    }
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def evaluate_stock(stock: str, days: int = 10, period: str = "5y") -> dict:
+    df = add_indicators(get_data(stock, period=period))
+    data = df.copy()
+    future = data["Close"].shift(-days)
+    data["Target"] = (future > data["Close"]).astype(float).where(future.notna())
+    data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES + ["Target"])
+    if len(data) < 250:
+        raise ValueError("歷史資料不足")
+
+    X, y = data[FEATURES], data["Target"].astype(int)
+    split = int(len(data) * 0.8)
+    end = split - days
+    model = _make_xgb()
+    model.fit(X.iloc[:end], y.iloc[:end])
+
+    test_y = y.iloc[split:]
+    prob = model.predict_proba(X.iloc[split:])[:, 1]
+    acc = accuracy_score(test_y, prob >= 0.5)
+    baseline = float((test_y == 1).mean())
+    auc = roc_auc_score(test_y, prob) if test_y.nunique() > 1 else np.nan
+    high = prob >= 0.65
+    hit = float(test_y.iloc[np.flatnonzero(high)].mean()) if high.any() else np.nan
+
+    latest_row = df[FEATURES].replace([np.inf, -np.inf], np.nan).dropna().tail(1)
+    latest_score = float(model.predict_proba(latest_row)[0, 1])
+    wf = walk_forward_eval(df, days=days)
+
+    return {
+        "股票": stock,
+        "天數": days,
+        "資料日期": str(df.index[-1].date()),
+        "最新模型分數": round(latest_score * 100, 2),
+        "測試準確率%": round(acc * 100, 2),
+        "全猜上漲%": round(baseline * 100, 2),
+        "AUC": round(auc, 3),
+        "高分樣本數": int(high.sum()),
+        "高分實際上漲%": round(hit * 100, 2) if pd.notna(hit) else np.nan,
+        "測試筆數": len(test_y),
+        "滾動樣本數": wf["wf_samples"],
+        "歷史基準勝率%": wf["wf_win_rate"],
+        "滾動AUC": wf["wf_auc"],
+    }
+
+try:
+    from lightgbm import LGBMClassifier
+    HAS_LGBM = True
+except Exception:
+    LGBMClassifier = None
+    HAS_LGBM = False
+
+
+def _make_lgbm() -> "LGBMClassifier":
+    return LGBMClassifier(
+        n_estimators=200,
+        max_depth=3,
+        learning_rate=0.03,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        reg_lambda=2.0,
+        random_state=42,
+        n_jobs=2,
+        verbose=-1,
+    )
+
+
+def _run_wf_model(
+    df: pd.DataFrame,
+    cost: float,
+    model_factory,
+    days: int = 10,
+    prob_th: float = 0.58,
+    train_window: int = 500,
+    step: int = 60,
+    embargo: int = 10,
+) -> dict:
+    data = df.copy()
+    future_ret = data["Close"].shift(-days) / data["Close"] - 1
+    data["Target"] = (future_ret > 0).astype(float).where(future_ret.notna())
+    data["FutureRet"] = future_ret
+    data = data.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES + ["Target", "FutureRet"])
+
+    trades = []
+    n = len(data)
+    for test_start in range(train_window + embargo, n - days, step):
+        test_end = min(test_start + step, n - days)
+        train_end = test_start - embargo - days
+        if train_end < 250:
+            continue
+        tr, te = data.iloc[:train_end], data.iloc[test_start:test_end]
+        if tr["Target"].nunique() < 2:
+            continue
+        model = model_factory()
+        model.fit(tr[FEATURES], tr["Target"].astype(int))
+        probs = model.predict_proba(te[FEATURES])[:, 1]
+        hit = te.loc[probs >= prob_th, "FutureRet"] - cost
+        trades.extend(hit.tolist())
+
+    if not trades:
+        return {"交易次數": 0, "扣成本勝率%": np.nan, "平均單筆%": np.nan, "累計近似%": np.nan}
+
+    s = pd.Series(trades)
+    return {
+        "交易次數": int(len(s)),
+        "扣成本勝率%": round(float((s > 0).mean() * 100), 1),
+        "平均單筆%": round(float(s.mean() * 100), 2),
+        "累計近似%": round(float(s.sum() * 100), 2),
+    }
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def compare_models_backtest(
+    stock: str,
+    days: int = 10,
+    prob_th: float = 0.58,
+    period: str = "5y",
+) -> pd.DataFrame:
+    df = add_indicators(get_data(stock, period=period))
+    cost = 0.0045 if stock.endswith(".TW") else 0.0015
+    cost_pct = round(cost * 100, 2)
+
+    rows = []
+    xgb_res = _run_wf_model(df, cost=cost, model_factory=_make_xgb, days=days, prob_th=prob_th)
+    rows.append({
+        "股票": stock,
+        "模型": "XGBoost",
+        "持有天數": days,
+        "門檻": prob_th,
+        "單邊/來回成本%": cost_pct,
+        **xgb_res,
+    })
+
+    if HAS_LGBM:
+        lgb_res = _run_wf_model(df, cost=cost, model_factory=_make_lgbm, days=days, prob_th=prob_th)
+        rows.append({
+            "股票": stock,
+            "模型": "LightGBM",
+            "持有天數": days,
+            "門檻": prob_th,
+            "單邊/來回成本%": cost_pct,
+            **lgb_res,
+        })
+
+    return pd.DataFrame(rows)

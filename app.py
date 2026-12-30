@@ -1,0 +1,163 @@
+import pandas as pd
+import streamlit as st
+from charts import plot_stock_analysis
+from core import HAS_LGBM, add_indicators, analyze_position_and_similarity, compare_models_backtest, get_data
+from scanner import (
+    TW_WATCHLIST,
+    US_WATCHLIST,
+    fast_prescreen,
+    load_cached_csvs,
+    parse_tickers,
+    run_batch_scan,
+    save_scan_results,
+)
+
+st.set_page_config(page_title="AI 台美股分析系統", layout="wide")
+st.title("AI 台美股智慧分析與回測系統")
+
+active_tag, cached = load_cached_csvs()
+
+with st.sidebar:
+    st.header("單股查詢設定")
+    ticker = st.text_input("股票代號（例：2454.TW、NVDA）", value="2454.TW").strip().upper()
+    horizon = st.selectbox("相似歷史天數", [5, 10, 20], index=1)
+    stop_atr = st.slider("ATR 停損倍數", 1.0, 3.0, 1.5, 0.5)
+    rr_ratio = st.slider("風險報酬比（1:R）", 1.0, 3.5, 2.0, 0.5)
+    st.caption(f"目前快取版本：{active_tag}")
+
+tab1, tab2, tab3, tab4 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細"])
+
+with tab1:
+    if st.button("開始分析單股", type="primary"):
+        try:
+            with st.spinner(f"下載並分析 {ticker} 中..."):
+                df = add_indicators(get_data(ticker))
+                pos = analyze_position_and_similarity(
+                    ticker, df, horizon=horizon, stop_atr=stop_atr, rr_ratio=rr_ratio
+                )
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("現價", pos["現價"])
+            c2.metric("位置判斷", pos["位置判斷"], f"120日分位 {pos['120日分位%']}%")
+            c3.metric(f"相似{horizon}日勝率", f"{pos['相似25筆勝率%']}%")
+            c4.metric("ATR 停損", pos["ATR停損"])
+            st.info(
+                f"建議買進區間：**{pos['建議買進區間']}**｜"
+                f"停利參考：**{pos['停利參考']}**（{pos['風報比']}）"
+            )
+            st.plotly_chart(plot_stock_analysis(ticker, df, pos), use_container_width=True)
+            st.dataframe(pd.DataFrame([pos]), use_container_width=True)
+        except Exception as e:
+            st.error(f"分析失敗：{e}")
+
+with tab2:
+    st.subheader(f"多股自動掃描（預設快取：{active_tag}）")
+
+    col_a, col_b, col_c = st.columns([1.2, 1.2, 1.6])
+    pool_mode = col_a.selectbox("股票池", ["全部（台+美）", "台股清單", "美股清單", "自訂清單"])
+    scan_days = col_multiselect = col_b.multiselect("掃描持有天數", [5, 10, 20], default=[5, 10])
+    custom_raw = col_c.text_input(
+        "自訂代號（逗號或空白分隔）",
+        value=", ".join(TW_WATCHLIST + US_WATCHLIST),
+    )
+
+    if pool_mode == "台股清單":
+        pool = TW_WATCHLIST
+    elif pool_mode == "美股清單":
+        pool = US_WATCHLIST
+    elif pool_mode == "自訂清單":
+        pool = parse_tickers(custom_raw)
+    else:
+        pool = TW_WATCHLIST + US_WATCHLIST
+
+    top_pre = st.slider("快速預篩保留檔數（兩段式掃描用）", 2, max(len(pool), 2), min(6, max(len(pool), 2)))
+    only_pass_wf = st.checkbox("只顯示滾動 AUC > 0.5 的穩健訊號", value=False)
+
+    btn1, btn2, btn3 = st.columns(3)
+    run_pre = btn1.button("1. 快速技術預篩")
+    run_full = btn2.button("2. 完整 AI 批次掃描", type="primary")
+    run_two_stage = btn3.button("3. 兩段式（先預篩再 AI）")
+
+    if run_pre:
+        with st.spinner("快速預篩中..."):
+            st.session_state["pre_df"] = fast_prescreen(pool, top_n=0)
+
+    if "pre_df" in st.session_state:
+        st.markdown("**快速預篩結果**")
+        st.dataframe(st.session_state["pre_df"], use_container_width=True)
+
+    target_pool = None
+    if run_full:
+        target_pool = pool
+    elif run_two_stage:
+        pre = fast_prescreen(pool, top_n=top_pre)
+        st.session_state["pre_df"] = pre
+        target_pool = [s for s in pre["股票"].tolist() if "錯誤" not in pre.columns or pd.isna(pre.loc[pre["股票"] == s, "錯誤"]).all()]
+
+    if target_pool is not None:
+        days_to_run = scan_days or [10]
+        bar = st.progress(0)
+        status = st.empty()
+
+        def _cb(done, total, msg):
+            bar.progress(min(done / max(total, 1), 1.0))
+            status.text(msg)
+
+        new_scan, new_pos = run_batch_scan(
+            target_pool, days_list=days_to_run, stop_atr=stop_atr, rr_ratio=rr_ratio, progress_cb=_cb
+        )
+        saved_tag = save_scan_results(new_scan, new_pos)
+        st.session_state["scan_df"] = new_scan
+        st.session_state["pos_df"] = new_pos
+        st.success(f"掃描完成並已存檔為 {saved_tag}（共 {len(target_pool)} 檔）")
+
+    display_scan = st.session_state.get("scan_df", cached.get("scan"))
+    if display_scan is not None and not display_scan.empty:
+        view_df = display_scan.copy()
+        if only_pass_wf and "滾動AUC" in view_df.columns:
+            view_df = view_df[pd.to_numeric(view_df["滾動AUC"], errors="coerce") > 0.5]
+        if "滾動AUC" in view_df.columns and "最新模型分數" in view_df.columns:
+            view_df = view_df.sort_values(["滾動AUC", "最新模型分數"], ascending=[False, False])
+        st.dataframe(view_df, use_container_width=True)
+        st.download_button(
+            "下載目前掃描榜 CSV",
+            data=view_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="scan_filtered.csv",
+            mime="text/csv",
+        )
+    else:
+        st.info("尚無掃描榜單，請點上方按鈕開始。")
+
+with tab3:
+    pos_view = st.session_state.get("pos_df", cached.get("pos"))
+    if pos_view is not None and not pos_view.empty:
+        st.dataframe(pos_view, use_container_width=True)
+    else:
+        st.warning("找不到位置與停損停利資料")
+
+with tab4:
+    st.subheader("AI 回測明細與雙模型對照")
+
+    col1, col2, col3 = st.columns([1.4, 1.4, 1.2])
+    bt_ticker = col1.text_input("回測股票代號", value=ticker, key="bt_ticker").strip().upper()
+    bt_days = col2.selectbox("回測持有天數", [5, 10, 20], index=1, key="bt_days")
+    prob_th = col3.slider("機率門檻", min_value=0.50, max_value=0.70, value=0.58, step=0.01, key="bt_th")
+
+    if not HAS_LGBM:
+        st.caption("目前未偵測到 `lightgbm`，按重算時會先跑 XGBoost；裝好後會自動並排 LightGBM。")
+
+    if st.button("重算目前股票 AI 滾動回測", type="primary"):
+        with st.spinner(f"計算 {bt_ticker} 滾動回測中..."):
+            res_df = compare_models_backtest(bt_ticker, days=bt_days, prob_th=prob_th)
+            st.session_state["bt_compare_df"] = res_df
+
+    if "bt_compare_df" in st.session_state:
+        st.markdown("**本次即時重算結果（XGBoost vs LightGBM）**")
+        st.dataframe(st.session_state["bt_compare_df"], use_container_width=True)
+
+    st.divider()
+    st.markdown(f"**歷史快取回測表（{active_tag}）**")
+    bt_view = cached.get("bt")
+    if bt_view is not None and not bt_view.empty:
+        st.dataframe(bt_view, use_container_width=True)
+    else:
+        st.warning("找不到 AI 回測明細快取資料")
