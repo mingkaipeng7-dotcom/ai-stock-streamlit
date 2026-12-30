@@ -295,3 +295,128 @@ def compare_models_backtest(
         })
 
     return pd.DataFrame(rows)
+
+import json
+from pathlib import Path
+
+WATCHLIST_FILE = Path(__file__).resolve().parent / "watchlist.json"
+DEFAULT_WATCHLIST = ["2330.TW", "2454.TW", "2317.TW", "NVDA", "AAPL"]
+
+
+def load_watchlist() -> list[str]:
+    if WATCHLIST_FILE.exists():
+        try:
+            data = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list) and data:
+                return [str(x).strip().upper() for x in data if str(x).strip()]
+        except Exception:
+            pass
+    return DEFAULT_WATCHLIST.copy()
+
+
+def save_watchlist(tickers: list[str]) -> None:
+    cleaned = []
+    seen = set()
+    for t in tickers:
+        s = str(t).strip().upper()
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+    WATCHLIST_FILE.write_text(
+        json.dumps(cleaned, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_intraday_data(stock: str, interval: str = "15m") -> pd.DataFrame:
+    # Yahoo Finance 盤中資料限制：15m 最多約 60 天，60m 最多約 730 天
+    period = "1mo" if interval == "15m" else "3mo"
+    df = yf.download(
+        stock,
+        period=period,
+        interval=interval,
+        auto_adjust=True,
+        progress=False,
+        threads=False,
+    )
+    if df is None or df.empty:
+        df = yf.Ticker(stock).history(period=period, interval=interval, auto_adjust=True)
+    if df is None or df.empty:
+        raise ValueError(f"無法取得 {stock} 的 {interval} 盤中資料")
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    df = df.rename(columns=lambda c: str(c).strip())
+    keep = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in df.columns]
+    df = df[keep].dropna().sort_index().copy()
+
+    # 加上均線方便盤中看撐壓
+    df["MA20"] = df["Close"].rolling(20).mean()
+    df["MA60"] = df["Close"].rolling(60).mean()
+    return df
+
+import math
+
+
+def calculate_position_size(
+    stock: str,
+    capital: float,
+    risk_pct: float,
+    entry_price: float,
+    stop_price: float,
+    target_price: float | None = None,
+    max_pos_pct: float = 30.0,
+    allow_odd_lot: bool = False,
+) -> dict:
+    ticker = stock.strip().upper()
+    is_tw = ticker.endswith(".TW") or ticker.endswith(".TWO")
+
+    if capital <= 0 or entry_price <= 0:
+        raise ValueError("總資金與進場價必須大於 0")
+    if stop_price >= entry_price:
+        raise ValueError("停損價必須低於進場價（目前僅支援做多計算）")
+
+    risk_per_share = entry_price - stop_price
+    risk_budget = capital * (risk_pct / 100.0)
+    max_budget = capital * (max_pos_pct / 100.0)
+
+    shares_by_risk = risk_budget / risk_per_share
+    shares_by_cap = max_budget / entry_price
+    raw_shares = min(shares_by_risk, shares_by_cap)
+
+    if is_tw and not allow_odd_lot:
+        lots = math.floor(raw_shares / 1000)
+        shares = lots * 1000
+    else:
+        lots = None
+        shares = math.floor(raw_shares)
+
+    est_cost = shares * entry_price
+    est_max_loss = shares * risk_per_share
+    pos_pct = (est_cost / capital) * 100 if capital else 0.0
+    loss_pct = (est_max_loss / capital) * 100 if capital else 0.0
+
+    limiting_factor = "單筆資金上限" if shares_by_cap < shares_by_risk else "單筆停損額度"
+
+    result = {
+        "股票": ticker,
+        "市場": "台股" if is_tw else "美股",
+        "建議股數": int(shares),
+        "建議張數(台股)": int(lots) if lots is not None else "-",
+        "預估投入金額": round(est_cost, 2),
+        "資金占比%": round(pos_pct, 2),
+        "預估最大虧損": round(est_max_loss, 2),
+        "虧損占總資金%": round(loss_pct, 2),
+        "限制條件": limiting_factor,
+    }
+
+    if target_price is not None and target_price > entry_price:
+        reward_per_share = target_price - entry_price
+        est_profit = shares * reward_per_share
+        rr = reward_per_share / risk_per_share
+        result["預估停利金額"] = round(est_profit, 2)
+        result["實際風報比"] = round(rr, 2)
+
+    return result

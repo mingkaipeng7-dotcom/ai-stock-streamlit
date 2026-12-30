@@ -1,7 +1,17 @@
 import pandas as pd
 import streamlit as st
-from charts import plot_stock_analysis
-from core import HAS_LGBM, add_indicators, analyze_position_and_similarity, compare_models_backtest, get_data
+from charts import plot_kline_with_volume, plot_stock_analysis
+from core import (
+    HAS_LGBM,
+    add_indicators,
+    analyze_position_and_similarity,
+    compare_models_backtest,
+    get_data,
+    get_intraday_data,
+    load_watchlist,
+    save_watchlist,
+    calculate_position_size,
+)
 from scanner import (
     TW_WATCHLIST,
     US_WATCHLIST,
@@ -17,24 +27,58 @@ st.title("AI 台美股智慧分析與回測系統")
 
 active_tag, cached = load_cached_csvs()
 
+if "watchlist" not in st.session_state:
+    st.session_state["watchlist"] = load_watchlist()
+
 with st.sidebar:
-    st.header("單股查詢設定")
-    ticker = st.text_input("股票代號（例：2454.TW、NVDA）", value="2454.TW").strip().upper()
+    st.header("自選股管理（自動記憶）")
+    new_ticker = st.text_input("新增代號（例：2308.TW、AMD）", value="").strip().upper()
+    c_add, c_del = st.columns(2)
+    if c_add.button("加入自選"):
+        if new_ticker and new_ticker not in st.session_state["watchlist"]:
+            st.session_state["watchlist"].append(new_ticker)
+            save_watchlist(st.session_state["watchlist"])
+            st.success(f"已加入 {new_ticker}")
+
+    selected_ticker = st.selectbox("選擇自選股", st.session_state["watchlist"])
+    if c_del.button("刪除目前"):
+        if len(st.session_state["watchlist"]) > 1:
+            st.session_state["watchlist"].remove(selected_ticker)
+            save_watchlist(st.session_state["watchlist"])
+            st.rerun()
+        else:
+            st.warning("至少保留 1 檔自選股")
+
+    ticker = selected_ticker
+    st.divider()
+    st.header("單股分析設定")
+    k_interval = st.radio("K 線週期", ["日線", "60分K", "15分K"], horizontal=True)
     horizon = st.selectbox("相似歷史天數", [5, 10, 20], index=1)
     stop_atr = st.slider("ATR 停損倍數", 1.0, 3.0, 1.5, 0.5)
     rr_ratio = st.slider("風險報酬比（1:R）", 1.0, 3.5, 2.0, 0.5)
     st.caption(f"目前快取版本：{active_tag}")
-
-tab1, tab2, tab3, tab4 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs(["單股診斷", "多股掃描榜", "位置與停損停利", "AI 回測明細", "資金控管計算機"])
 
 with tab1:
     if st.button("開始分析單股", type="primary"):
         try:
-            with st.spinner(f"下載並分析 {ticker} 中..."):
-                df = add_indicators(get_data(ticker))
+            with st.spinner(f"下載並分析 {ticker}（{k_interval}）中..."):
+                df_daily = add_indicators(get_data(ticker))
                 pos = analyze_position_and_similarity(
-                    ticker, df, horizon=horizon, stop_atr=stop_atr, rr_ratio=rr_ratio
+                    ticker, df_daily, horizon=horizon, stop_atr=stop_atr, rr_ratio=rr_ratio
                 )
+                st.session_state["last_pos"] = pos
+
+                if k_interval == "日線":
+                    plot_df = df_daily
+                    fig = plot_kline_with_volume(ticker, plot_df, title_suffix="日線", bars=120, pos_info=pos)
+                elif k_interval == "60分K":
+                    plot_df = get_intraday_data(ticker, interval="60m")
+                    fig = plot_kline_with_volume(ticker, plot_df, title_suffix="60分K", bars=120)
+                else:
+                    plot_df = get_intraday_data(ticker, interval="15m")
+                    fig = plot_kline_with_volume(ticker, plot_df, title_suffix="15分K", bars=120)
+
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("現價", pos["現價"])
             c2.metric("位置判斷", pos["位置判斷"], f"120日分位 {pos['120日分位%']}%")
@@ -44,11 +88,10 @@ with tab1:
                 f"建議買進區間：**{pos['建議買進區間']}**｜"
                 f"停利參考：**{pos['停利參考']}**（{pos['風報比']}）"
             )
-            st.plotly_chart(plot_stock_analysis(ticker, df, pos), use_container_width=True)
+            st.plotly_chart(fig, use_container_width=True)
             st.dataframe(pd.DataFrame([pos]), use_container_width=True)
         except Exception as e:
             st.error(f"分析失敗：{e}")
-
 with tab2:
     st.subheader(f"多股自動掃描（預設快取：{active_tag}）")
 
@@ -161,3 +204,48 @@ with tab4:
         st.dataframe(bt_view, use_container_width=True)
     else:
         st.warning("找不到 AI 回測明細快取資料")
+
+with tab5:
+    st.subheader("資金控管與建議買進股數計算機")
+    last_pos = st.session_state.get("last_pos", {})
+
+    default_stock = last_pos.get("股票", ticker)
+    default_entry = float(last_pos.get("現價", 100.0))
+    default_stop = float(last_pos.get("ATR停損", round(default_entry * 0.95, 2)))
+    default_target = float(last_pos.get("停利參考", round(default_entry * 1.10, 2)))
+
+    c1, c2, c3 = st.columns(3)
+    calc_stock = c1.text_input("股票代號", value=default_stock, key="calc_stock").strip().upper()
+    capital = c2.number_input("帳戶總資金", min_value=1000.0, value=1000000.0, step=50000.0)
+    risk_pct = c3.slider("單筆最大風險（占總資金 %）", 0.5, 5.0, 1.5, 0.5)
+
+    c4, c5, c6, c7 = st.columns(4)
+    entry_price = c4.number_input("預計進場價", min_value=0.01, value=default_entry, step=1.0)
+    stop_price = c5.number_input("停損價", min_value=0.01, value=default_stop, step=1.0)
+    target_price = c6.number_input("停利參考價", min_value=0.01, value=default_target, step=1.0)
+    max_pos_pct = c7.slider("單檔資金上限 %", 5.0, 100.0, 30.0, 5.0)
+
+    allow_odd_lot = st.checkbox("台股允許零股計算（未勾選則以 1 張 = 1,000 股無條件捨去）", value=False)
+
+    try:
+        plan = calculate_position_size(
+            stock=calc_stock,
+            capital=capital,
+            risk_pct=risk_pct,
+            entry_price=entry_price,
+            stop_price=stop_price,
+            target_price=target_price,
+            max_pos_pct=max_pos_pct,
+            allow_odd_lot=allow_odd_lot,
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("建議股數", f"{plan['建議股數']:,} 股", f"張數：{plan['建議張數(台股)']}")
+        m2.metric("預估投入金額", f"{plan['預估投入金額']:,.2f}", f"占比 {plan['資金占比%']}%")
+        m3.metric("預估最大虧損", f"{plan['預估最大虧損']:,.2f}", f"占資金 {plan['虧損占總資金%']}%")
+        m4.metric("預估停利金額", f"{plan.get('預估停利金額', 0):,.2f}", f"風報比 {plan.get('實際風報比', '-')}")
+
+        st.caption(f"本次倉位主要由「{plan['限制條件']}」決定（尚未計入手續費與證交稅）。")
+        st.dataframe(pd.DataFrame([plan]), use_container_width=True)
+    except Exception as e:
+        st.warning(str(e))
