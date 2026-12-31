@@ -1,5 +1,7 @@
 streamlit
-yfinance
+yfinance>=0.2.54
+curl_cffi
+certifi
 pandas
 numpy
 scikit-learn
