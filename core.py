@@ -1,5 +1,6 @@
 import os
-os.environ["CURL_CA_BUNDLE"] = r"C:\Users\Public\cacert.pem"
+import certifi
+os.environ["CURL_CA_BUNDLE"] = certifi.where()
 import numpy as np
 import pandas as pd
 import streamlit as st
